@@ -2032,6 +2032,41 @@ func (a *AgentLoop) namespacedKey(sessionKey string) string {
 	return sessionKey
 }
 
+// signalHistoryCap bounds the signal-namespace side of a signal turn's
+// merged history (fix/signal-deferred-trim-context): one quarter of the
+// turn message budget, minimum 4, so an aged signal session (one result
+// per silent wake-up, never pruned) cannot crowd the main conversation
+// out of trimTurnMessages' recent window.
+func (a *AgentLoop) signalHistoryCap() int {
+	limit := a.maxTurnMessages / 4
+	if limit < 4 {
+		limit = 4
+	}
+	return limit
+}
+
+// mergeSignalHistory builds the history chain for a signal turn: the
+// signal namespace's most recent entries first, a divider, then the main
+// conversation snapshot LAST — adjacent to the current turn, so the
+// just-finished task/completion pair sits inside the tail window
+// trimTurnMessages always preserves. The main side is left unbounded
+// here; the turn trim owns its budget. Only the signal side is bounded:
+// it is the unbounded accumulator (stale wake-up results) that caused
+// the blindness.
+func (a *AgentLoop) mergeSignalHistory(signalHist, mainHist []string) []string {
+	limit := a.signalHistoryCap()
+	signalSide := signalHist
+	if len(signalSide) > limit {
+		signalSide = signalSide[len(signalSide)-limit:]
+	}
+	div := "system: [Preceding entries are recent signal wake-ups handled separately. The entries below are the main conversation for this chat — read it before acting; work already visible here must not be redone.]"
+	merged := make([]string, 0, len(signalSide)+len(mainHist)+1)
+	merged = append(merged, signalSide...)
+	merged = append(merged, div)
+	merged = append(merged, mainHist...)
+	return merged
+}
+
 func (a *AgentLoop) dispatchMessage(ctx context.Context, msg chat.Inbound) {
 	// Use session key from metadata if provided (e.g. per-user group sessions)
 	sessionKey := msg.Channel + ":" + msg.ChatID
@@ -2628,10 +2663,25 @@ func (a *AgentLoop) dispatchMessage(ctx context.Context, msg chat.Inbound) {
 	// check_messages) fires right after the interactive turn completed a
 	// task, the signal-turn agent would otherwise re-do work it can't see
 	// was already done. Build signal turns from a READ-ONLY snapshot of the
-	// main session history plus the signal's own namespace history — the
-	// main conversation first, then a divider, then the signal session
-	// (which accumulates prior signal results). Writes still go to the
-	// signal session only; the main session is never mutated by signal turns.
+	// main session history plus the signal's own namespace history.
+	// Writes still go to the signal session only; the main session is never
+	// mutated by signal turns.
+	//
+	// Ordering contract (fix/signal-deferred-trim-context): the SIGNAL side
+	// is bounded to the most recent signalHistoryCap() entries and placed
+	// FIRST, with the divider, and the main conversation LAST. The signal
+	// namespace accumulates one result per silent wake-up and ages without
+	// bound (t1797458069814350632: a gitignored runtime sessions/ dir let a
+	// stale 35-entry signal:telegram:1.json pre-seed a local test run), so
+	// unbounded merge in front of the main conversation pushed the
+	// just-finished task/completion pair out of trimTurnMessages' recent
+	// window — the signal turn went blind exactly when the wake-up followed
+	// a completed task. Placing the main history adjacent to the current
+	// turn puts that pair inside the window the trim always protects; the
+	// signal-side bound keeps fat namespaces from burning the whole message
+	// budget on stale wake-up results. The hard trim itself is untouched —
+	// the fat-turn no-op wedge protection stays intact.
+	//
 	// Signal turns with the silent flag get an explicit contract in the
 	// prompt: the model may end its turn with the literal marker [silent]
 	// when nothing warrants user attention. The marker is stripped at the
@@ -2645,12 +2695,7 @@ func (a *AgentLoop) dispatchMessage(ctx context.Context, msg chat.Inbound) {
 	buildHistory := sess.GetHistory()
 	if isSignal && !isSystemChannel(msg.Channel) {
 		if mainHist, ok := a.sessions.SnapshotHistory(sessionKey); ok && len(mainHist) > 0 {
-			div := "system: [The entries above are the main conversation for this chat. What follows is the history of prior signal wake-ups handled separately.]"
-			merged := make([]string, 0, len(mainHist)+len(buildHistory)+1)
-			merged = append(merged, mainHist...)
-			merged = append(merged, div)
-			merged = append(merged, buildHistory...)
-			buildHistory = merged
+			buildHistory = a.mergeSignalHistory(buildHistory, mainHist)
 		}
 	}
 	messages := a.context.BuildMessages(buildHistory, userContent, msg.Channel, msg.ChatID, msg.SenderID, memCtx, memories, msg.Metadata)
